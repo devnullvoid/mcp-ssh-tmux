@@ -12,9 +12,10 @@ from .validation import CommandValidator
 class TmuxSessionManager:
     READ_FILE_FALLBACK_HISTORY_LINES = 200
 
-    def __init__(self, session_name: str = "mcp-ssh"):
+    def __init__(self, session_name: str = "mcp-ssh", socket_name: str = "mcp-ssh"):
         self.session_name = session_name
-        self.server = libtmux.Server()
+        self.socket_name = socket_name
+        self.server = libtmux.Server(socket_name=socket_name)
         self._session = None
         self._window_connections: Dict[str, Dict[str, Optional[str]]] = {}
         self._dead_since: Dict[str, float] = {}

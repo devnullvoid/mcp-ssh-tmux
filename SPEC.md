@@ -16,6 +16,7 @@ The AI Agent is responsible for:
 
 ## Internal State
 - **tmux Session Name**: \`mcp-ssh\`
+- **tmux Socket Name**: \`mcp-ssh\` (isolated via \`-L mcp-ssh\` to avoid collision with default user tmux sessions)
 - **Window Management**: Each window is named with a unique ID (\`user@host-<short-uuid>\` or \`host-<short-uuid>\`).
 - **Persistence**: If the MCP server dies, \`tmux\` keeps the SSH connections open. Re-opening the MCP server allows the agent to re-attach to existing windows.
 

@@ -17,9 +17,16 @@ def test_session_manager_init(mock_tmux):
     manager = TmuxSessionManager(session_name="test-session")
     
     assert manager.session_name == "test-session"
+    assert manager.socket_name == "mcp-ssh"
     # Access the session property to trigger the call
     _ = manager.session
     mock_instance.sessions.get.assert_called_with(session_name="test-session", default=None)
+
+def test_session_manager_custom_socket():
+    with patch('libtmux.Server') as mock_server:
+        manager = TmuxSessionManager(session_name="test-session", socket_name="custom-socket")
+        assert manager.socket_name == "custom-socket"
+        mock_server.assert_called_with(socket_name="custom-socket")
 
 def test_resolve_connection_success(mock_tmux):
     with patch('subprocess.run') as mock_run:

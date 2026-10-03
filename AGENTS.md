@@ -8,7 +8,7 @@
 ## Current Infrastructure
 - **Environment**: `uv` (Python 3.14+)
 - **Command Runner**: `just` (see `Justfile`)
-- **Core Library**: `libtmux` (v0.30+ API used)
+- **Core Library**: `libtmux` (v0.30+ API used) with isolated socket (`socket_name="mcp-ssh"`)
 - **Logic**: `mcp_ssh_tmux/session_manager.py` and `server.py`.
 
 ## Technical Insights for Future Agents
@@ -37,6 +37,7 @@
     - `TmuxSessionManager.close_window` kills the entire tmux session if the last active SSH window is closed.
     - **Dead Session Reaper**: A background task (started via FastMCP `lifespan`) automatically kills sessions that have been dead (disconnected) for >24 hours.
     - **Manual Cleanup**: The `cleanup_dead_sessions` tool allows bulk purging of dead sessions. `TmuxSessionManager` tracks death timestamps in memory (`_dead_since`) to support age-based filtering.
+- **Dedicated Tmux Socket**: We use `libtmux.Server(socket_name="mcp-ssh")` to run the tmux server on an isolated socket (`mcp-ssh`). This avoids collisions with the user's personal tmux sessions. Attaching manually requires `tmux -L mcp-ssh a`.
 - **Lazy Init**: `server.py` uses `get_manager()` for lazy initialization to avoid creating empty tmux sessions on server startup.
 
 ### Transports

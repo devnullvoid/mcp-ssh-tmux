@@ -23,7 +23,7 @@ def cleanup_test_session():
     """Cleanup the test tmux session after each test."""
     yield
     import libtmux
-    server = libtmux.Server()
+    server = libtmux.Server(socket_name="mcp-ssh")
     session = server.sessions.get(session_name="mcp-ssh-test", default=None)
     if session:
         session.kill()

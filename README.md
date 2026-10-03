@@ -14,7 +14,8 @@ Traditional SSH automation runs individual commands without state tracking betwe
 ## Key Features
 
 -   **Persistence**: SSH connections stay alive in `tmux` even if the MCP server or your AI client restarts.
--   **Observability**: You can manually run `tmux attach -t mcp-ssh` to see exactly what the agent is doing in real-time.
+-   **Observability**: You can manually run `tmux -L mcp-ssh a` to see exactly what the agent is doing in real-time.
+-   **Isolation**: Runs on its own dedicated tmux socket (`mcp-ssh`), completely isolated from your personal tmux sessions.
 -   **Reliability**: Uses `ssh -G` for robust config resolution (handles aliases, identity files, etc.).
 -   **Safety**: Built-in command validation to prevent common dangerous operations.
 -   **File Transfer**: Native tools for reading and writing remote files. Reads prefer a full-file SSH transfer and fall back to the existing PTY when needed.
@@ -98,11 +99,17 @@ The server will be available at `http://localhost:8080/mcp`.
 - **Best for text files**: `read_remote_file()` is intended for configs, source, logs, and similar text content.
 
 ### Session Management
-
+ 
 - **Do not close sessions with active processes**: Closing a session terminates all running commands (builds, downloads, etc.)
 - **Monitor long-running tasks**: Use `get_snapshot()` to check progress without closing the session
 - **Sessions persist**: SSH connections remain alive in tmux even if the MCP server restarts
-- **Manual inspection**: Run `tmux attach -t mcp-ssh` to see what's happening in real-time
+- **Isolated Tmux Socket**: The server runs its own tmux server on a separate socket (`mcp-ssh`) to prevent interfering with your personal tmux sessions.
+- **Manual inspection**: To manually connect to the MCP tool's tmux session, you must use the `-L` flag and specify the socket:
+  ```bash
+  tmux -L mcp-ssh a
+  # or
+  tmux -L mcp-ssh attach -t mcp-ssh
+  ```
 
 ## Acknowledgments
 
