@@ -102,7 +102,7 @@ The server will be available at `http://localhost:8080/mcp`.
  
 - **Do not close sessions with active processes**: Closing a session terminates all running commands (builds, downloads, etc.)
 - **Monitor long-running tasks**: Use `get_snapshot()` to check progress without closing the session
-- **Sessions persist**: SSH connections remain alive in tmux even if the MCP server restarts
+- **Sessions persist**: SSH connections remain alive in tmux even if the MCP server restarts. After upgrading from v0.2.9 or earlier, reconnect from the MCP client to manage your sessions. You can still attach manually to finish work in older windows.
 - **Isolated Tmux Socket**: The server runs its own tmux server on a separate socket (`mcp-ssh`) to prevent interfering with your personal tmux sessions.
 - **Manual inspection**: To manually connect to the MCP tool's tmux session, you must use the `-L` flag and specify the socket:
   ```bash

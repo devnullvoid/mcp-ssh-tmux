@@ -1,4 +1,4 @@
-import os
+import json
 import libtmux
 import uuid
 import subprocess
@@ -6,106 +6,111 @@ import re
 import shlex
 import time
 from typing import Optional, List, Dict, Any
-from pathlib import Path
 from .validation import CommandValidator
 
 class TmuxSessionManager:
     READ_FILE_FALLBACK_HISTORY_LINES = 200
+    CONNECTION_OPTION = "@mcp-ssh-connection"
 
     def __init__(self, session_name: str = "mcp-ssh", socket_name: str = "mcp-ssh"):
         self.session_name = session_name
         self.socket_name = socket_name
         self.server = libtmux.Server(socket_name=socket_name)
-        self._session = None
-        self._window_connections: Dict[str, Dict[str, Optional[str]]] = {}
         self._dead_since: Dict[str, float] = {}
         self.command_validator = CommandValidator()
 
     @property
     def session(self):
-        """Property that ensures the tmux session is alive and returns it."""
-        session = self.server.sessions.get(session_name=self.session_name, default=None)
-        if not session:
-            session = self.server.new_session(session_name=self.session_name)
-        self._session = session
-        return self._session
+        """Find the existing tmux session without creating a local shell."""
+        return self.server.sessions.get(session_name=self.session_name, default=None)
 
-    def _resolve_connection(self, host: str) -> Dict[str, str]:
-        """Resolve SSH connection parameters using ssh -G."""
+    @staticmethod
+    def _ssh_destination(host: str, username: Optional[str], port: Optional[int]) -> List[str]:
+        # SSH config can interpolate destination values into local shell commands.
+        if host.startswith("-") or not re.fullmatch(
+            r"[A-Za-z0-9_.-]+|[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]+(?:%[A-Za-z0-9_.-]+)?", host
+        ):
+            raise ValueError("Invalid SSH host")
+        if username and (username.startswith("-") or not re.fullmatch(r"[A-Za-z0-9_.@+-]+", username)):
+            raise ValueError("Invalid SSH username")
+        if port is not None and not 1 <= port <= 65535:
+            raise ValueError("Invalid SSH port")
+
+        args = []
+        if username:
+            args.extend(["-l", username])
+        if port is not None:
+            args.extend(["-p", str(port)])
+        return [*args, "--", host]
+
+    def _resolve_connection(
+        self, host: str, username: Optional[str] = None, port: Optional[int] = None
+    ) -> Dict[str, str]:
+        """Resolve display names using the same destination as the SSH launch."""
+        destination = self._ssh_destination(host, username, port)
         try:
             result = subprocess.run(
-                ["ssh", "-G", host],
-                capture_output=True,
-                text=True,
-                check=True
+                ["ssh", "-G", *destination], capture_output=True, text=True, check=True
             )
-            config = {}
-            for line in result.stdout.splitlines():
-                parts = line.split(" ", 1)
-                if len(parts) == 2:
-                    config[parts[0].lower()] = parts[1]
-            return config
         except subprocess.CalledProcessError:
             return {"hostname": host}
+        return dict(line.split(" ", 1) for line in result.stdout.splitlines() if " " in line)
 
     def open_ssh(self, host: str, username: Optional[str] = None, port: Optional[int] = None) -> str:
         """Open a new SSH connection in a new tmux window."""
-        config = self._resolve_connection(host)
-        
+        destination = self._ssh_destination(host, username, port)
+        config = self._resolve_connection(host, username, port)
         resolved_host = config.get("hostname", host)
         resolved_user = username or config.get("user")
-        resolved_port = port or config.get("port")
-        resolved_key = config.get("identityfile")
+        display_name = f"{resolved_user}@{resolved_host}" if resolved_user else resolved_host
+        display_name = re.sub(r"[^A-Za-z0-9_.@%:+-]", "_", display_name)
+        window_name = f"{display_name}-{uuid.uuid4().hex[:4]}"
 
-        short_id = uuid.uuid4().hex[:4]
-        if resolved_user:
-            window_name = f"{resolved_user}@{resolved_host}-{short_id}"
+        # Start with an empty pane so even an immediate SSH failure can be captured.
+        session = self.session
+        if session is None:
+            result = self.server.cmd(
+                "new-session", "-d", "-s", self.session_name, "-x", "120", "-y", "40",
+                "-n", window_name, "-P", "-F", "#{window_id}", "",
+            )
         else:
-            window_name = f"{resolved_host}-{short_id}"
-        
-        window_id = window_name
-        
-        ssh_cmd = "ssh"
-        if resolved_port and str(resolved_port) != "22":
-            ssh_cmd += f" -p {resolved_port}"
-        if resolved_key and resolved_key != "~/.ssh/id_rsa":
-             ssh_cmd += f" -i {resolved_key}"
-        if resolved_user:
-            ssh_cmd += f" {resolved_user}@{resolved_host}"
-        else:
-            ssh_cmd += f" {resolved_host}"
-
-        new_win = self.session.new_window(window_name=window_id, attach=False, window_shell=ssh_cmd)
-        self._window_connections[window_id] = {
-            "host": resolved_host,
-            "user": resolved_user,
-            "port": str(resolved_port) if resolved_port else None,
-            "identityfile": resolved_key,
-        }
-        
-        # Set a standard large size (120x40)
+            result = session.cmd(
+                "new-window", "-d", "-n", window_name, "-P", "-F", "#{window_id}", "",
+                target=f"{session.session_id}:",
+            )
+        if result.returncode:
+            raise RuntimeError("Could not create SSH window: " + " ".join(result.stderr))
+        window = libtmux.Window.from_window_id(server=self.server, window_id=result.stdout[0])
         try:
-            new_win.active_pane.resize_pane(x=120, y=40)
-        except:
-            pass # Might fail if tmux version doesn't support direct resize on detached pane
-            
-        new_win.set_option("remain-on-exit", "on")
+            pane = window.active_pane
+            window.set_option("remain-on-exit", "on")
+            result = pane.cmd(
+                "respawn-pane", "-k", "--", "ssh", "-e", "none", *destination
+            )
+            if result.returncode:
+                raise RuntimeError("Could not start SSH: " + " ".join(result.stderr))
+            window.set_option(self.CONNECTION_OPTION, json.dumps({
+                "pane": pane.pane_id, "host": host, "user": username, "port": port,
+            }))
+        except Exception:
+            window.kill()
+            raise
+        return window_name
 
-        # Cleanup ANY other windows if this is our first SSH window
-        # (Usually just the one default window created by libtmux)
-        all_windows = self.session.windows
-        if len(all_windows) > 1:
-            for w in all_windows:
-                if w.window_id != new_win.window_id:
-                    # If the other window is a default one (no '@' or '-' usually)
-                    # or if it's named 0, bash, fish, zsh
-                    if "@" not in w.window_name or w.window_name in ["0", "bash", "fish", "zsh"]:
-                        try:
-                            w.kill()
-                        except:
-                            pass
-        
-        return window_id
+    def _window_connection(self, window) -> Optional[dict]:
+        result = window.cmd("show-options", "-wqv", self.CONNECTION_OPTION)
+        if result.returncode or not result.stdout:
+            return None
+        connection = json.loads(result.stdout[0])
+        pane = window.active_pane
+        if pane is None or connection["pane"] != pane.pane_id:
+            return None
+        return connection
+
+    def get_window(self, window_id: str):
+        session = self.session
+        window = session.windows.get(window_name=window_id, default=None) if session else None
+        return window if window and self._window_connection(window) else None
 
     def _is_pane_dead(self, pane) -> bool:
         """Return True if the pane's process has exited."""
@@ -119,7 +124,12 @@ class TmuxSessionManager:
         """List all SSH windows, including dead ones."""
         windows = []
         now = time.time()
-        for w in self.session.windows:
+        session = self.session
+        if session is None:
+            return windows
+        for w in session.windows:
+            if not self._window_connection(w):
+                continue
             window_id = w.window_name
             pane = w.active_pane
             dead = self._is_pane_dead(pane)
@@ -170,7 +180,7 @@ class TmuxSessionManager:
 
     def get_snapshot(self, window_id: str, lines: int = 40) -> str:
         """Capture the current screen of the tmux window and clean it."""
-        window = self.session.windows.get(window_name=window_id, default=None)
+        window = self.get_window(window_id)
         if not window:
             return f"Error: Window {window_id} not found."
         
@@ -185,58 +195,17 @@ class TmuxSessionManager:
         raw_text = "\n".join(raw_lines)
         return self._strip_ansi(raw_text)
 
-    def _get_connection_info(self, window_id: str) -> Dict[str, Optional[str]]:
-        """Return the resolved SSH connection info for a window."""
-        connection = self._window_connections.get(window_id)
-        if connection:
-            return connection
-
-        window = self.session.windows.get(window_name=window_id, default=None)
-        if not window:
-            raise ValueError(f"Window {window_id} not found")
-
-        # Best-effort fallback for sessions restored from an existing tmux server.
-        window_name = window.window_name
-        host_part = window_name.rsplit("-", 1)[0]
-        if "@" in host_part:
-            user, host = host_part.split("@", 1)
-        else:
-            user, host = None, host_part
-
-        connection = {
-            "host": host,
-            "user": user,
-            "port": None,
-            "identityfile": None,
-        }
-        self._window_connections[window_id] = connection
-        return connection
-
     def _build_ssh_command(self, window_id: str) -> List[str]:
         """Build a direct SSH command for out-of-band file transfer attempts."""
-        connection = self._get_connection_info(window_id)
-        host = connection.get("host")
-        if not host:
-            raise ValueError(f"Missing host info for window {window_id}")
-
-        cmd = [
-            "ssh",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=5",
+        window = self.get_window(window_id)
+        connection = self._window_connection(window) if window else None
+        if connection is None:
+            raise ValueError(f"Window {window_id} not found")
+        destination = self._ssh_destination(connection["host"], connection["user"], connection["port"])
+        return [
+            "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+            "-o", "RemoteCommand=none", *destination,
         ]
-        port = connection.get("port")
-        if port and port != "22":
-            cmd.extend(["-p", port])
-
-        identityfile = connection.get("identityfile")
-        if identityfile and identityfile != "~/.ssh/id_rsa":
-            cmd.extend(["-i", identityfile])
-
-        user = connection.get("user")
-        cmd.append(f"{user}@{host}" if user else host)
-        return cmd
 
     def _read_file_via_direct_ssh(self, window_id: str, remote_path: str) -> Optional[str]:
         """Try to read the remote file via a fresh SSH exec instead of pane capture."""
@@ -256,7 +225,7 @@ class TmuxSessionManager:
         """Try to write a file via a fresh SSH exec using tee. Returns True on success."""
         cmd = self._build_ssh_command(window_id)
         tee_flag = "-a " if append else ""
-        tee_cmd = f"tee {tee_flag}{shlex.quote(remote_path)} > /dev/null"
+        tee_cmd = f"tee {tee_flag}-- {shlex.quote(remote_path)} > /dev/null"
         cmd.append(tee_cmd)
 
         result = subprocess.run(
@@ -280,7 +249,7 @@ class TmuxSessionManager:
             if not is_valid:
                 raise ValueError(f"Command validation failed: {error}")
 
-        window = self.session.windows.get(window_name=window_id, default=None)
+        window = self.get_window(window_id)
         if not window:
             raise ValueError(f"Window {window_id} not found")
 
@@ -294,9 +263,15 @@ class TmuxSessionManager:
         if literal:
             # Split into separate args so tmux interprets key names
             # e.g. "yes Enter" → tmux send-keys yes Enter
-            pane.cmd("send-keys", *keys.split())
+            self._send_pane_keys(pane, *keys.split())
         else:
-            pane.send_keys(keys, enter=True, literal=False)
+            self._send_pane_keys(pane, keys, "Enter")
+
+    @staticmethod
+    def _send_pane_keys(pane, *keys: str):
+        # tmux parses trailing semicolons as command separators, even in argv.
+        escaped = [key[:-1] + r"\;" if key.endswith(";") else key for key in keys]
+        pane.cmd("send-keys", "--", *escaped)
 
     async def read_file(
         self,
@@ -305,7 +280,7 @@ class TmuxSessionManager:
         fallback_lines: Optional[int] = None,
     ) -> str:
         """Read a remote text file, preferring a direct SSH exec over pane capture."""
-        window = self.session.windows.get(window_name=window_id, default=None)
+        window = self.get_window(window_id)
         if not window:
             raise ValueError(f"Window {window_id} not found")
 
@@ -319,7 +294,7 @@ class TmuxSessionManager:
         cmd = f" cat -- {quoted_path} && echo {marker}"
         history_lines = fallback_lines or self.READ_FILE_FALLBACK_HISTORY_LINES
         
-        pane.send_keys(cmd, enter=True)
+        self._send_pane_keys(pane, cmd, "Enter")
         
         import asyncio
         max_attempts = 10
@@ -351,7 +326,7 @@ class TmuxSessionManager:
 
     def write_file(self, window_id: str, remote_path: str, content: str, append: bool = False):
         """Write content to a remote file, preferring a direct SSH exec over PTY."""
-        window = self.session.windows.get(window_name=window_id, default=None)
+        window = self.get_window(window_id)
         if not window:
             raise ValueError(f"Window {window_id} not found")
 
@@ -363,27 +338,12 @@ class TmuxSessionManager:
         pane = window.active_pane
         encoded_content = base64.b64encode(content.encode()).decode()
         redirect = "-a " if append else ""
-        cmd = f" echo '{encoded_content}' | base64 -d | tee {redirect}{remote_path} > /dev/null"
-        pane.send_keys(cmd, enter=True)
+        cmd = f" echo '{encoded_content}' | base64 -d | tee {redirect}-- {shlex.quote(remote_path)} > /dev/null"
+        self._send_pane_keys(pane, cmd, "Enter")
 
     def close_window(self, window_id: str):
-        """Close the tmux window and kill session if it's the last one."""
-        try:
-            session = self.session
-            window = session.windows.get(window_name=window_id, default=None)
-            if window:
-                window.kill()
-            self._window_connections.pop(window_id, None)
+        """Close a managed window. tmux removes a session when its last window closes."""
+        window = self.get_window(window_id)
+        if window:
+            window.kill()
             self._dead_since.pop(window_id, None)
-            
-            # Check if any non-default windows remain
-            try:
-                remaining = session.windows
-                if len(remaining) == 0:
-                    session.kill()
-                elif len(remaining) == 1 and remaining[0].window_name in ["0", "bash", "fish", "zsh"]:
-                    session.kill()
-            except:
-                pass # Session already gone
-        except:
-            pass # Server/Session inaccessible

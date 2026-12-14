@@ -1,3 +1,5 @@
+import json
+
 import pytest
 import time
 from unittest.mock import MagicMock, patch, AsyncMock
@@ -11,6 +13,83 @@ def mock_tmux():
         # Mock server.sessions.get
         mock_instance.sessions.get.return_value = mock_session
         yield mock_instance, mock_session
+
+def managed_window(name="win-id", host="remote-host", user=None, port=None):
+    window = MagicMock(window_name=name)
+    window.active_pane.pane_id = "%1"
+    window.cmd.return_value.returncode = 0
+    window.cmd.return_value.stdout = [json.dumps({
+        "pane": "%1", "host": host, "user": user, "port": port,
+    })]
+    return window
+
+
+def test_list_without_session_does_not_create_one(mock_tmux):
+    server, _ = mock_tmux
+    server.sessions.get.return_value = None
+    manager = TmuxSessionManager()
+
+    assert manager.list_windows() == []
+    assert "not found" in manager.get_snapshot("bash")
+    server.new_session.assert_not_called()
+    server.cmd.assert_not_called()
+
+
+@pytest.mark.parametrize(("host", "user", "port"), [
+    ("-invalid", None, None),
+    ("example.com extra", None, None),
+    ("example.com", "-invalid", None),
+    ("example.com", "two words", None),
+    ("example.com", None, 65536),
+])
+def test_reject_invalid_destination_before_ssh_or_tmux(mock_tmux, host, user, port):
+    server, _ = mock_tmux
+    manager = TmuxSessionManager()
+    with patch("subprocess.run") as run, pytest.raises(ValueError):
+        manager.open_ssh(host, user, port)
+
+    run.assert_not_called()
+    server.sessions.get.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("registered", [False, True])
+async def test_refuse_unmanaged_pane(mock_tmux, registered):
+    _, session = mock_tmux
+    window = managed_window(name="user@host-abcd")
+    if registered:
+        window.active_pane.pane_id = "%2"
+    else:
+        window.cmd.return_value.stdout = []
+    session.windows.get.return_value = window
+    session.windows.__iter__.return_value = iter([window])
+    manager = TmuxSessionManager()
+
+    assert manager.list_windows() == []
+    assert "not found" in manager.get_snapshot(window.window_name)
+    with patch("subprocess.run") as run:
+        with pytest.raises(ValueError, match="not found"):
+            manager.send_keys(window.window_name, "Enter", literal=True)
+        with pytest.raises(ValueError, match="not found"):
+            await manager.read_file(window.window_name, "/tmp/test.txt")
+        with pytest.raises(ValueError, match="not found"):
+            manager.write_file(window.window_name, "/tmp/test.txt", "data")
+        run.assert_not_called()
+    manager.close_window(window.window_name)
+    window.kill.assert_not_called()
+    window.active_pane.cmd.assert_not_called()
+
+
+def test_raw_keys_keep_tmux_options_and_separators_literal(mock_tmux):
+    _, session = mock_tmux
+    window = managed_window()
+    session.windows.get.return_value = window
+    manager = TmuxSessionManager()
+
+    manager.send_keys("win-id", "-n text; Enter", literal=True)
+
+    window.active_pane.cmd.assert_called_with("send-keys", "--", "-n", r"text\;", "Enter")
+
 
 def test_session_manager_init(mock_tmux):
     mock_instance, mock_session = mock_tmux
@@ -51,27 +130,29 @@ def test_open_ssh_naming(mock_tmux):
     with patch.object(manager, '_resolve_connection') as mock_resolve:
         mock_resolve.return_value = {"hostname": "remote-host", "user": "admin"}
         
-        mock_window = MagicMock()
-        mock_window.window_name = "admin@remote-host-xxxx"
-        mock_window.window_id = "@123"
-        mock_session.new_window.return_value = mock_window
-        mock_session.windows = [mock_window]
-        
-        window_id = manager.open_ssh("remote-host")
-        
-        assert "admin@remote-host-" in window_id
-        mock_session.new_window.assert_called_once()
+        mock_window = managed_window()
+        mock_session.cmd.return_value.returncode = 0
+        mock_session.cmd.return_value.stdout = ["@123"]
+        mock_window.active_pane.cmd.return_value.returncode = 0
+
+        with patch("libtmux.Window.from_window_id", return_value=mock_window):
+            window_id = manager.open_ssh("my-alias", port=2222)
+
+        assert window_id.startswith("admin@remote-host-")
+        mock_window.active_pane.cmd.assert_called_once_with(
+            "respawn-pane", "-k", "--", "ssh", "-e", "none", "-p", "2222", "--", "my-alias"
+        )
 
 def test_list_multiple_windows(mock_tmux):
     mock_instance, mock_session = mock_tmux
     manager = TmuxSessionManager()
     
     # Mock multiple windows
-    win1 = MagicMock()
+    win1 = managed_window()
     win1.window_name = "user@host1-aaaa"
-    win2 = MagicMock()
+    win2 = managed_window()
     win2.window_name = "user@host1-bbbb" # Same host, different ID
-    win3 = MagicMock()
+    win3 = managed_window()
     win3.window_name = "admin@host2-cccc" # Different host
     
     mock_session.windows = [win1, win2, win3]
@@ -88,9 +169,9 @@ def test_cleanup_dead_windows(mock_tmux):
     manager = TmuxSessionManager()
     
     # Mock one live and one dead window
-    live_win = MagicMock()
+    live_win = managed_window()
     live_win.window_name = "live-win"
-    dead_win = MagicMock()
+    dead_win = managed_window()
     dead_win.window_name = "dead-win"
     
     # Mock session.windows to be a list that also has a .get method
@@ -137,14 +218,14 @@ async def test_read_file_logic(mock_tmux):
     mock_instance, mock_session = mock_tmux
     manager = TmuxSessionManager()
     
-    mock_window = MagicMock()
+    mock_window = managed_window()
     mock_pane = mock_window.active_pane
     mock_session.windows.get.return_value = mock_window
     
     # In read_file, we use pane.capture_pane() directly
     # and we call get_snapshot which also calls capture_pane
     
-    with patch.object(manager, 'get_snapshot') as mock_snapshot:
+    with patch.object(manager, "_read_file_via_direct_ssh", return_value=None):
         with patch('uuid.uuid4') as mock_uuid:
             mock_uuid.return_value.hex = "MARKER_LONG_HEX"
             expected_marker = "__MCP_EOF_MARKER_L__"
@@ -156,8 +237,6 @@ async def test_read_file_logic(mock_tmux):
                 f"{expected_marker}"
             ]
             
-            # Setup mock_snapshot for any other calls
-            mock_snapshot.return_value = f"file content\n{expected_marker}"
             
             with patch('asyncio.sleep', new_callable=AsyncMock):
                 content = await manager.read_file("win-id", "/tmp/test.txt")
@@ -167,14 +246,7 @@ async def test_read_file_logic(mock_tmux):
 async def test_read_file_prefers_direct_ssh(mock_tmux):
     mock_instance, mock_session = mock_tmux
     manager = TmuxSessionManager()
-    manager._window_connections["win-id"] = {
-        "host": "remote-host",
-        "user": "admin",
-        "port": "2222",
-        "identityfile": "~/.ssh/id_ed25519",
-    }
-
-    mock_window = MagicMock()
+    mock_window = managed_window(user="admin", port=2222)
     mock_session.windows.get.return_value = mock_window
 
     with patch("subprocess.run") as mock_run:
@@ -189,7 +261,7 @@ async def test_read_file_prefers_direct_ssh(mock_tmux):
         ssh_cmd = mock_run.call_args.args[0]
         assert ssh_cmd[:5] == ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
         assert "-p" in ssh_cmd
-        assert "admin@remote-host" in ssh_cmd
+        assert ssh_cmd[-7:-1] == ["-l", "admin", "-p", "2222", "--", "remote-host"]
         assert ssh_cmd[-1] == "cat -- /tmp/test.txt"
 
 @pytest.mark.asyncio
@@ -197,7 +269,7 @@ async def test_read_file_falls_back_to_pane_capture(mock_tmux):
     mock_instance, mock_session = mock_tmux
     manager = TmuxSessionManager()
 
-    mock_window = MagicMock()
+    mock_window = managed_window()
     mock_pane = mock_window.active_pane
     mock_session.windows.get.return_value = mock_window
 
@@ -224,7 +296,7 @@ async def test_read_file_uses_custom_fallback_lines(mock_tmux):
     mock_instance, mock_session = mock_tmux
     manager = TmuxSessionManager()
 
-    mock_window = MagicMock()
+    mock_window = managed_window()
     mock_pane = mock_window.active_pane
     mock_session.windows.get.return_value = mock_window
 

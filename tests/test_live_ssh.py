@@ -3,6 +3,8 @@ import time
 import os
 import subprocess
 import asyncio
+import uuid
+from shutil import which
 from mcp_ssh_tmux.session_manager import TmuxSessionManager
 
 # We use localhost for a "real" test if possible.
@@ -18,19 +20,20 @@ def is_localhost_ssh_ready():
     except:
         return False
 
-@pytest.fixture(autouse=True)
-def cleanup_test_session():
-    """Cleanup the test tmux session after each test."""
-    yield
-    import libtmux
-    server = libtmux.Server(socket_name="mcp-ssh")
-    session = server.sessions.get(session_name="mcp-ssh-test", default=None)
-    if session:
-        session.kill()
+@pytest.fixture
+def isolated_manager():
+    if which("tmux") is None:
+        pytest.skip("tmux is not installed")
+    manager = TmuxSessionManager(socket_name=f"mcp-ssh-test-{uuid.uuid4().hex}")
+    try:
+        yield manager
+    finally:
+        manager.server.cmd("kill-server")
+
 
 @pytest.mark.skipif(not is_localhost_ssh_ready(), reason="Localhost SSH not accessible")
-def test_live_localhost_session():
-    manager = TmuxSessionManager(session_name="mcp-ssh-test")
+def test_live_localhost_session(isolated_manager):
+    manager = isolated_manager
     window_id = None
     try:
         # 1. Open Session
@@ -41,13 +44,17 @@ def test_live_localhost_session():
         time.sleep(2) # Give it time to connect
         snapshot = manager.get_snapshot(window_id)
         assert len(snapshot) > 0
+        restarted = TmuxSessionManager(socket_name=manager.socket_name)
+        assert restarted.list_windows()[0]["window_id"] == window_id
+        assert restarted.get_snapshot(window_id)
+        manager = restarted
         print(f"\nInitial snapshot length: {len(snapshot)}")
         
         # 3. Run a simple command
-        manager.send_keys(window_id, "echo 'hello world'")
+        manager.send_keys(window_id, "printf '%s%s\\n' hello ' world';")
         time.sleep(1)
         snapshot = manager.get_snapshot(window_id)
-        assert "hello world" in snapshot
+        assert "hello world" in snapshot.splitlines()
         
         # 4. Test read_file
         test_file = f"/tmp/mcp_test_{int(time.time())}.txt"

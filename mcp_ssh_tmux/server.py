@@ -44,7 +44,7 @@ def get_snapshot_with_hints(session_id: str, lines: int = 40) -> str:
     snapshot = manager.get_snapshot(session_id, lines=lines)
 
     # Check for dead pane first — overrides other hints
-    window = manager.session.windows.get(window_name=session_id, default=None)
+    window = manager.get_window(session_id)
     if window and manager._is_pane_dead(window.active_pane):
         return snapshot + "\n\n[INFO: The SSH connection is closed. This is the final terminal output. Use close_session() to clean up.]"
 
@@ -63,7 +63,10 @@ def open_session(host: str, username: Optional[str] = None, port: Optional[int] 
     
     The host can be an SSH config alias or a hostname/IP. The session_id will be in the format 'user@host-<id>'.
     The initial snapshot is included in the response to verify connection success."""
-    window_id = get_manager().open_ssh(host, username, port)
+    try:
+        window_id = get_manager().open_ssh(host, username, port)
+    except ValueError as exc:
+        return f"Error: {exc}"
     return f"Session opened. ID: {window_id}\n\nInitial Snapshot:\n{get_snapshot_with_hints(window_id)}"
 
 @mcp.tool()
